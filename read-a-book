@@ -1,0 +1,509 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+
+require 'bundler/setup'  # Ensure gems from Gemfile are loaded
+require 'mini_magick'
+require 'rtesseract'
+require 'fileutils'
+require 'tmpdir'
+
+# Ebook Reader Automation Script
+# Automates page navigation, OCR extraction, and text compilation from ebook readers.
+class EbookAutomator
+  def initialize(content_region: nil, wait_time: 3.0, output_file: nil, preserve_formatting: false)
+    @content_region = content_region
+    @wait_time = wait_time
+    @output_file = output_file || "ebook_extract_#{Time.now.strftime('%Y%m%d_%H%M%S')}.md"
+    @preserve_formatting = preserve_formatting
+
+    # OCR and comparison settings
+    @unchanged_count = 0
+    @max_unchanged = 2
+    @previous_screenshot_path = nil
+    @extracted_text = []
+    @page_hashes = []  # Track content hashes for duplicate detection
+    @start_time = nil
+    @pages_with_text = 0
+    @target_app = nil  # Track the ebook reader app
+
+    # Temporary directory for screenshots
+    @temp_dir = Dir.mktmpdir('ebook_automation')
+
+    # Verify dependencies
+    verify_dependencies
+  end
+
+  def run_automation
+    begin
+      # Setup
+      select_content_region unless @content_region
+      
+      display_automation_settings
+
+      # Give user time to focus on the ebook reader with countdown
+      puts "\nSwitch to your ebook reader now!"
+      5.downto(1) do |i|
+        print "\rStarting in #{i} seconds..."
+        sleep 1
+      end
+      print "\rStarting now!              \n\n"
+      
+      # Capture the current app as our target
+      @target_app = get_frontmost_app
+      puts "📱 Monitoring app: #{@target_app}"
+      
+      @start_time = Time.now
+
+      page_count = 0
+
+      while @unchanged_count < @max_unchanged
+        page_count += 1
+        start_time = Time.now
+        
+        # Show progress with elapsed time
+        display_progress(page_count)
+        
+        # Wait for the ebook reader to regain focus if needed
+        wait_for_app_focus if @target_app
+
+        # 1. Take screenshot of content area
+        current_screenshot_path = take_screenshot(region: @content_region)
+
+        unless current_screenshot_path
+          STDERR.puts 'Failed to take screenshot'
+          break
+        end
+
+        # 2. Navigate to next page (right arrow)
+        navigate_next_page
+
+        # 3. Compare with previous screenshot to detect end
+        if @previous_screenshot_path
+          if images_are_similar?(current_screenshot_path, @previous_screenshot_path)
+            @unchanged_count += 1
+            puts "📄 Screenshot unchanged (#{@unchanged_count}/#{@max_unchanged})"
+
+            if @unchanged_count >= @max_unchanged
+              puts '📚 Reached end of document (no changes detected)'
+              File.delete(current_screenshot_path) if File.exist?(current_screenshot_path)
+              break
+            end
+          else
+            @unchanged_count = 0
+          end
+        end
+
+        # 4. Perform OCR on the screenshot we just took
+        perform_ocr(current_screenshot_path, page_count)
+
+        # 5. Clean up previous screenshot and save current for next comparison
+        File.delete(@previous_screenshot_path) if @previous_screenshot_path && File.exist?(@previous_screenshot_path)
+        @previous_screenshot_path = current_screenshot_path
+
+        # 6. Smart wait - ensure minimum time between screenshots
+        elapsed = Time.now - start_time
+        remaining_wait = @wait_time - elapsed
+
+        if remaining_wait > 0
+          puts "⏳ OCR took #{elapsed.round(2)}s, waiting #{remaining_wait.round(2)}s more..."
+          sleep remaining_wait
+        else
+          puts "⚡ OCR took #{elapsed.round(2)}s (>= #{@wait_time}s), continuing immediately"
+        end
+      end
+
+      # Save extracted text
+      save_extracted_text
+
+    rescue Interrupt
+      puts "\nAutomation stopped by user"
+      save_extracted_text
+    rescue => e
+      STDERR.puts "\nError during automation: #{e.message}"
+      STDERR.puts e.backtrace.first(5) if e.backtrace
+      save_extracted_text
+    ensure
+      cleanup_temp_files
+    end
+  end
+
+  private
+
+  def verify_dependencies
+    # Check if screencapture is available (built into macOS)
+    unless system('which screencapture > /dev/null 2>&1')
+      STDERR.puts 'Error: screencapture command not found. This script requires macOS.'
+      exit 1
+    end
+
+    # Check if tesseract is available
+    unless system('which tesseract > /dev/null 2>&1')
+      STDERR.puts 'Error: Tesseract not found. Install with: brew install tesseract'
+      exit 1
+    end
+
+    puts 'Dependencies verified ✓'
+  end
+
+  def validate_region_dimensions(x, y, width, height)
+    if width <= 0 || height <= 0
+      STDERR.puts "Invalid dimensions: width=#{width}, height=#{height}"
+      return false
+    end
+    true
+  end
+
+  def select_content_region
+    puts 'We need to determine the content area coordinates.'
+    puts 'Method 1: Enter coordinates manually (if you know them)'
+    puts 'Method 2: Use interactive selection'
+    print 'Choose method (1 or 2): '
+
+    method = gets.chomp
+
+    case method
+    when '1'
+      print 'Enter x coordinate: '
+      x = gets.chomp.to_i
+      print 'Enter y coordinate: '
+      y = gets.chomp.to_i
+      print 'Enter width: '
+      width = gets.chomp.to_i
+      print 'Enter height: '
+      height = gets.chomp.to_i
+
+      if validate_region_dimensions(x, y, width, height)
+        @content_region = [x, y, width, height]
+      else
+        puts 'Invalid dimensions, please try again.'
+        select_content_region
+      end
+    when '2'
+      puts 'Interactive selection using AppleScript...'
+      interactive_region_selection
+    else
+      puts 'Invalid choice, using interactive selection...'
+      interactive_region_selection
+    end
+
+    puts "Content region set to: #{@content_region}"
+  end
+
+  def interactive_region_selection
+    # Use AppleScript to get mouse coordinates
+    puts 'Position your mouse at the TOP-LEFT corner of the content area and press Enter...'
+    gets
+
+    x1, y1 = get_mouse_position
+
+    puts 'Now position your mouse at the BOTTOM-RIGHT corner of the content area and press Enter...'
+    gets
+
+    x2, y2 = get_mouse_position
+
+    width = x2 - x1
+    height = y2 - y1
+    
+    if validate_region_dimensions(x1, y1, width, height)
+      @content_region = [x1, y1, width, height]
+    else
+      puts 'Invalid selection. Please try again.'
+      interactive_region_selection
+    end
+  end
+
+  def get_mouse_position
+    script = <<~APPLESCRIPT
+      tell application "System Events"
+        set mousePos to (get the mouse position)
+        return item 1 of mousePos as string & "," & item 2 of mousePos as string
+      end tell
+    APPLESCRIPT
+
+    result = `osascript -e '#{script}'`.chomp
+    result.split(',').map(&:to_i)
+  end
+
+  def take_screenshot(region: nil)
+    timestamp = Time.now.to_f
+    filename = File.join(@temp_dir, "screenshot_#{timestamp}.png")
+
+    cmd = if region
+      x, y, width, height = region
+      "screencapture -R #{x},#{y},#{width},#{height} '#{filename}' 2>/dev/null"
+    else
+      "screencapture '#{filename}' 2>/dev/null"
+    end
+    
+    system(cmd) ? filename : nil
+  end
+
+  def images_are_similar?(img1_path, img2_path, threshold: 0.95)
+    return false unless img1_path && img2_path
+    return false unless File.exist?(img1_path) && File.exist?(img2_path)
+
+    # Use ImageMagick to compare images
+    img1 = MiniMagick::Image.open(img1_path)
+    img2 = MiniMagick::Image.open(img2_path)
+
+    # Ensure same size
+    return false if img1.width != img2.width || img1.height != img2.height
+
+    # Use ImageMagick compare with RMSE metric
+    result = `compare -metric RMSE '#{img1_path}' '#{img2_path}' /dev/null 2>&1`
+    
+    # Parse the result - format is "value (normalized)"
+    if result =~ /(\d+\.?\d*)\s*\(/
+      rmse = $1.to_f
+      max_rmse = 65535.0  # Maximum for 16-bit images
+      similarity = 1.0 - (rmse / max_rmse)
+      
+      return similarity >= threshold
+    end
+    
+    false
+  rescue MiniMagick::Error => e
+    STDERR.puts "Image comparison error: #{e.message}"
+    false
+  end
+
+  def perform_ocr(screenshot_path, page_number)
+    return unless File.exist?(screenshot_path)
+
+    # Perform OCR using rtesseract with formatting support
+    text = if @preserve_formatting
+      extract_with_formatting(screenshot_path)
+    else
+      RTesseract.new(screenshot_path, options: '--psm 6').to_s
+    end
+
+    # Clean up text
+    text = text.strip
+    unless text.empty?
+      @extracted_text << text
+      @pages_with_text += 1
+      
+      # Check for duplicate content
+      text_hash = text.hash
+      if @page_hashes.include?(text_hash)
+        puts "⚠️  Duplicate content detected on page #{page_number}"
+      else
+        @page_hashes << text_hash
+      end
+      
+      puts "✓ Extracted #{text.length} characters from page #{page_number}"
+    else
+      puts "✗ No text found on page #{page_number}"
+    end
+
+  rescue => e
+    STDERR.puts "OCR error on page #{page_number}: #{e.message}"
+  end
+
+  def navigate_next_page
+    # Use AppleScript to send right arrow key
+    script = <<~APPLESCRIPT
+      tell application "System Events"
+        key code 124
+      end tell
+    APPLESCRIPT
+
+    system("osascript -e '#{script}' 2>/dev/null")
+  end
+
+  def save_extracted_text
+    if @extracted_text.empty?
+      puts '❌ No text was extracted'
+      return
+    end
+
+    begin
+      File.open(@output_file, 'w', encoding: 'utf-8') do |file|
+        file.puts "# Extracted Ebook Content\n"
+        file.puts "*Extracted on #{Time.now.strftime('%Y-%m-%d %H:%M:%S')}*\n"
+        file.puts "---\n"
+
+        @extracted_text.each do |text|
+          next if text.strip.empty?
+
+          # Clean up text formatting for markdown
+          cleaned_text = text.gsub(/\n{3,}/, "\n\n").strip
+
+          file.puts "#{cleaned_text}\n\n"
+        end
+      end
+
+      total_chars = @extracted_text.sum(&:length)
+      unique_pages = @page_hashes.uniq.length
+      
+      puts "\n" + "="*50
+      puts "EXTRACTION COMPLETE"
+      puts "="*50
+      puts "📄 Output file: #{@output_file}"
+      puts "📊 Pages processed: #{@extracted_text.length}"
+      puts "📝 Pages with text: #{@pages_with_text}"
+      puts "🔍 Unique pages: #{unique_pages}"
+      puts "📏 Total characters: #{total_chars}"
+      
+      if @start_time
+        duration = Time.now - @start_time
+        pages_per_min = (@extracted_text.length / duration * 60).round(1)
+        # Use Time.at to format duration nicely
+        formatted_duration = if duration >= 3600
+          Time.at(duration).utc.strftime("%H:%M:%S")
+        else
+          Time.at(duration).utc.strftime("%M:%S")
+        end
+        puts "⏱️  Duration: #{formatted_duration} (#{pages_per_min} pages/min)"
+      end
+      
+      puts "="*50
+
+    rescue => e
+      STDERR.puts "Error saving file: #{e.message}"
+    end
+  end
+
+  def cleanup_temp_files
+    FileUtils.rm_rf(@temp_dir) if @temp_dir && Dir.exist?(@temp_dir)
+  end
+
+  def display_progress(page_count)
+    if @start_time && page_count > 1
+      elapsed = Time.now - @start_time
+      avg_time = elapsed / (page_count - 1)
+      formatted_elapsed = elapsed >= 60 ? Time.at(elapsed).utc.strftime("%M:%S") : "#{elapsed.round(1)}s"
+      puts "\n📖 Page #{page_count} | ⏱ #{formatted_elapsed} elapsed | 📊 #{avg_time.round(1)}s/page avg"
+    else
+      puts "\n📖 Processing page #{page_count}..."
+    end
+  end
+
+  def display_automation_settings
+    puts "\n" + "="*50
+    puts "🚀 Starting automation..."
+    puts "🎯 Content region: #{@content_region || 'Full screen'}"
+    puts "💾 Output file: #{@output_file}"
+    puts "⏱  Wait time: #{@wait_time}s minimum"
+    puts "📄 Formatting: #{@preserve_formatting ? 'Preserving structure' : 'Plain text'}"
+    puts "🛑 Press Ctrl+C to stop early"
+    puts "="*50
+  end
+  
+  def get_frontmost_app
+    script = <<~APPLESCRIPT
+      tell application "System Events"
+        set frontApp to name of first application process whose frontmost is true
+        return frontApp
+      end tell
+    APPLESCRIPT
+    
+    result = `osascript -e '#{script}' 2>/dev/null`.chomp
+    result.empty? ? nil : result
+  end
+  
+  def wait_for_app_focus
+    return unless @target_app
+    
+    paused = false
+    while (current_app = get_frontmost_app) != @target_app
+      unless paused
+        puts "\n⏸️  Paused: Waiting for '#{@target_app}' to regain focus (current: '#{current_app}')"
+        paused = true
+      end
+      sleep 0.5
+    end
+    
+    if paused
+      puts "▶️  Resumed: '#{@target_app}' is now active"
+    end
+  end
+
+  def extract_with_formatting(screenshot_path)
+    # Try to extract with hOCR for better formatting
+    begin
+      hocr = RTesseract.new(screenshot_path, output: 'hocr').to_s
+      
+      # Parse hOCR to extract text while preserving structure
+      text_blocks = []
+      
+      # Extract paragraphs
+      hocr.scan(/<p[^>]*class='ocr_par'[^>]*>(.*?)<\/p>/m) do |match|
+        paragraph_html = match[0]
+        # Extract text from spans within paragraph
+        paragraph_text = paragraph_html.gsub(/<[^>]+>/, ' ').gsub(/\s+/, ' ').strip
+        text_blocks << paragraph_text unless paragraph_text.empty?
+      end
+      
+      # If no paragraphs found, try extracting lines
+      if text_blocks.empty?
+        hocr.scan(/<span[^>]*class='ocr_line'[^>]*>(.*?)<\/span>/m) do |match|
+          line_text = match[0].gsub(/<[^>]+>/, ' ').gsub(/\s+/, ' ').strip
+          text_blocks << line_text unless line_text.empty?
+        end
+      end
+      
+      text_blocks.join("\n\n")
+    rescue => e
+      STDERR.puts "Warning: hOCR extraction failed, falling back to plain text: #{e.message}"
+      # Fallback to regular OCR
+      RTesseract.new(screenshot_path, options: '--psm 6').to_s
+    end
+  end
+end
+
+# Main execution
+def main(args = ARGV)
+  # Simple argument handling for help
+  if args.include?('--help') || args.include?('-h')
+    puts <<~HELP
+      Usage: #{$0} [options]
+      
+      This is an interactive ebook OCR automation script.
+      Run without arguments for interactive mode.
+      
+      Options:
+        --help, -h    Show this help message
+      
+      The script will prompt you for:
+        - Wait time between pages
+        - Output filename
+        - Formatting preservation option
+        - Content area selection
+    HELP
+    exit 0
+  end
+  
+  puts '📖 Ebook Reader Automation Script'
+  puts '=' * 50
+
+  # Get custom settings from user
+  print 'Enter wait time after page navigation (default 3.0s): '
+  wait_input = gets.chomp
+  wait_time = wait_input.empty? ? 3.0 : [wait_input.to_f, 0.5].max  # Minimum 0.5s
+
+  print 'Enter output filename (default: auto-generated): '
+  output_file = gets.chomp
+  output_file = nil if output_file.empty?
+
+  print 'Preserve formatting using hOCR? (y/N): '
+  formatting_input = gets.chomp.downcase
+  preserve_formatting = formatting_input.start_with?('y')
+
+  if preserve_formatting
+    puts 'Note: Formatting preservation may be slower but will attempt to preserve structure'
+  end
+
+  # Create and run automator
+  automator = EbookAutomator.new(
+    wait_time: wait_time,
+    output_file: output_file,
+    preserve_formatting: preserve_formatting
+  )
+
+  automator.run_automation
+end
+
+if __FILE__ == $PROGRAM_NAME
+  main(ARGV)
+end
