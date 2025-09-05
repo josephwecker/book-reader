@@ -5,6 +5,7 @@ GEM
     logger (1.7.0)
     mini_magick (4.13.2)
     ostruct (0.6.3)
+    rexml (3.4.2)
     rtesseract (3.1.4)
 
 PLATFORMS
@@ -16,6 +17,7 @@ DEPENDENCIES
   logger
   mini_magick (~> 4.12)
   ostruct
+  rexml
   rtesseract (~> 3.1)
 
 BUNDLED WITH

@@ -924,7 +924,8 @@ def main(args = ARGV)
     preserve_formatting: preserve_formatting,
     debug_mode: debug_mode,
     center_horizontal: center_horizontal,
-    center_vertical: center_vertical
+    center_vertical: center_vertical,
+    save_xml: save_xml
   )
 
   automator.run_automation
