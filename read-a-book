@@ -10,12 +10,14 @@ require 'tmpdir'
 # Ebook Reader Automation Script
 # Automates page navigation, OCR extraction, and text compilation from ebook readers.
 class EbookAutomator
-  def initialize(content_region: nil, wait_time: 3.0, output_file: nil, preserve_formatting: false, debug_mode: false)
+  def initialize(content_region: nil, wait_time: 3.0, output_file: nil, preserve_formatting: false, debug_mode: false, center_horizontal: false, center_vertical: false)
     @content_region = content_region
     @wait_time = wait_time
     @output_file = output_file || "ebook_extract_#{Time.now.strftime('%Y%m%d_%H%M%S')}.md"
     @preserve_formatting = preserve_formatting
     @debug_mode = debug_mode
+    @center_horizontal = center_horizontal
+    @center_vertical = center_vertical
 
     # OCR and comparison settings
     @unchanged_count = 0
@@ -166,6 +168,7 @@ class EbookAutomator
 
     case method
     when '1'
+      puts 'Enter coordinates in UI/scaled resolution (same as mouse coordinates)'
       print 'Enter x coordinate: '
       x = gets.chomp.to_i
       print 'Enter y coordinate: '
@@ -177,6 +180,7 @@ class EbookAutomator
 
       if validate_region_dimensions(x, y, width, height)
         @content_region = [x, y, width, height]
+        apply_centering if @center_horizontal || @center_vertical
       else
         puts 'Invalid dimensions, please try again.'
         select_content_region
@@ -206,21 +210,83 @@ class EbookAutomator
     gets
 
     x1, y1 = get_mouse_position
+    puts "  Top-left (mouse coords): [#{x1}, #{y1}]"
 
     puts 'Now position your mouse at the BOTTOM-RIGHT corner of the content area and press Enter...'
     gets
 
     x2, y2 = get_mouse_position
+    puts "  Bottom-right (mouse coords): [#{x2}, #{y2}]"
 
     width = x2 - x1
     height = y2 - y1
     
+    # Mouse coordinates from cliclick are in UI/scaled resolution (1792x1120)
+    # screencapture -R also expects UI/scaled coordinates, not native resolution
+    puts "  Region: [#{x1}, #{y1}, #{width}x#{height}]"
+    
     if validate_region_dimensions(x1, y1, width, height)
       @content_region = [x1, y1, width, height]
+      apply_centering if @center_horizontal || @center_vertical
     else
       puts 'Invalid selection. Please try again.'
       interactive_region_selection
     end
+  end
+
+  def get_display_resolution
+    # Get the UI/scaled resolution (what mouse coordinates use)
+    # NOT the native pixel resolution
+    
+    # Method 1: Check if we have a saved resolution in environment or config file
+    if File.exist?('.display_resolution')
+      config = File.read('.display_resolution').strip
+      if config =~ /(\d+)x(\d+)/
+        return [$1.to_i, $2.to_i]
+      end
+    end
+    
+    # Method 2: Try system_profiler to get the UI resolution (not always available)
+    display_info = `system_profiler SPDisplaysDataType 2>/dev/null`
+    if display_info =~ /UI Looks like:\s*(\d+)\s*x\s*(\d+)/
+      return [$1.to_i, $2.to_i]
+    end
+    
+    # Method 3: Check native resolution and common scaling factors
+    if display_info =~ /Resolution:\s*(\d+)\s*x\s*(\d+)/
+      native_w = $1.to_i
+      native_h = $2.to_i
+      
+      # Common retina scaling factors
+      # For 3072x1920, common scales are:
+      # - 1536x960 (2x scaling - "looks like 1536x960")
+      # - 1792x1120 (your current setting - "more space")
+      # - 1280x800 (2.4x scaling - "larger text")
+      
+      case [native_w, native_h]
+      when [3072, 1920]
+        # MacBook Pro 14" default scaled resolutions
+        puts "  Detected MacBook Pro 14\" display (3072x1920 native)"
+        puts "  Using common 'more space' setting: 1792x1120"
+        puts "  (To use a different resolution, create .display_resolution file)"
+        return [1792, 1120]
+      when [3456, 2234]
+        # MacBook Pro 16" 
+        return [2016, 1302]  # Common "more space" setting
+      when [3024, 1964]
+        # MacBook Air 15"
+        return [1764, 1145]  # Common "more space" setting
+      else
+        # For other displays, assume 2x scaling (most common)
+        return [native_w / 2, native_h / 2]
+      end
+    end
+    
+    # Final fallback
+    puts "  ⚠️  Could not detect display resolution"
+    puts "  Using default: 1792x1120"
+    puts "  To set your actual resolution, create a .display_resolution file with contents like: 1792x1120"
+    return [1792, 1120]
   end
 
   def get_mouse_position
@@ -424,6 +490,62 @@ class EbookAutomator
       puts "   Review these to check capture quality"
     end
   end
+  
+  def apply_centering
+    # Get actual display resolution
+    display_width, display_height = get_display_resolution
+    
+    if @debug_mode
+      puts "  Display resolution detected: #{display_width}x#{display_height}"
+    end
+    
+    # Get the current region values
+    x, y, width, height = @content_region
+    
+    # The region values are ALREADY in display coordinates when they get here
+    # (either from manual entry or from interactive selection which scales them)
+    # So we don't need to scale them again
+    actual_width = width
+    actual_height = height
+    original_x = x
+    original_y = y
+    
+    # Calculate positions based on centering options
+    final_x = if @center_horizontal
+      centered = (display_width - actual_width) / 2
+      # Don't allow negative values
+      [centered, 0].max
+    else
+      original_x
+    end
+    
+    final_y = if @center_vertical
+      centered = (display_height - actual_height) / 2
+      # Don't allow negative values
+      [centered, 0].max
+    else
+      original_y
+    end
+    
+    # Store the region in display coordinates (for screencapture command)
+    @content_region = [final_x, final_y, actual_width, actual_height]
+    
+    if @debug_mode
+      puts "  Centering calculation:"
+      puts "    Input (display coords): [#{x}, #{y}, #{width}x#{height}]"
+      puts "    Display resolution: #{display_width}x#{display_height}"
+      puts "    Horizontal centering: #{@center_horizontal ? 'ON' : 'OFF'}"
+      puts "    Vertical centering: #{@center_vertical ? 'ON' : 'OFF'}"
+      puts "    Final (display coords): [#{final_x}, #{final_y}, #{actual_width}x#{actual_height}]"
+      
+      if actual_width > display_width
+        puts "    ⚠️  Warning: Width (#{actual_width}) exceeds display width (#{display_width})"
+      end
+      if actual_height > display_height
+        puts "    ⚠️  Warning: Height (#{actual_height}) exceeds display height (#{display_height})"
+      end
+    end
+  end
 
   def display_progress(page_count)
     if @start_time && page_count > 1
@@ -595,11 +717,30 @@ end
 def main(args = ARGV)
   # Simple argument handling
   debug_mode = false
+  center_horizontal = false
+  center_vertical = false
   
   # Check for debug flag
   if args.include?('--debug')
     debug_mode = true
     args.delete('--debug')
+  end
+  
+  # Check for center flags
+  if args.include?('--center')
+    center_horizontal = true
+    center_vertical = true
+    args.delete('--center')
+  end
+  
+  if args.include?('--center-horizontal')
+    center_horizontal = true
+    args.delete('--center-horizontal')
+  end
+  
+  if args.include?('--center-vertical')
+    center_vertical = true
+    args.delete('--center-vertical')
   end
   
   # Check for help
@@ -611,8 +752,11 @@ def main(args = ARGV)
       Run without arguments for interactive mode.
       
       Options:
-        --help, -h    Show this help message
-        --debug       Enable debug mode (save screenshots and test OCR modes)
+        --help, -h           Show this help message
+        --debug              Enable debug mode (save screenshots and test OCR modes)
+        --center             Center the capture region on a 3072x1920 display (both H & V)
+        --center-horizontal  Center horizontally only
+        --center-vertical    Center vertically only
       
       The script will prompt you for:
         - Wait time between pages
@@ -652,13 +796,41 @@ def main(args = ARGV)
   if debug_mode
     puts '🔍 Debug mode enabled - screenshots will be saved for analysis'
   end
+  
+  # Only ask about centering if neither flag was set via command line
+  if !center_horizontal && !center_vertical
+    print 'Center the capture region? (N)one/(H)orizontal/(V)ertical/(B)oth: '
+    center_input = gets.chomp.downcase
+    case center_input
+    when 'h'
+      center_horizontal = true
+    when 'v'
+      center_vertical = true
+    when 'b'
+      center_horizontal = true
+      center_vertical = true
+    end
+  end
+  
+  if center_horizontal || center_vertical
+    mode = if center_horizontal && center_vertical
+      'horizontally and vertically'
+    elsif center_horizontal
+      'horizontally'
+    else
+      'vertically'
+    end
+    puts "🎯 Centering #{mode} on 3072x1920 display"
+  end
 
   # Create and run automator
   automator = EbookAutomator.new(
     wait_time: wait_time,
     output_file: output_file,
     preserve_formatting: preserve_formatting,
-    debug_mode: debug_mode
+    debug_mode: debug_mode,
+    center_horizontal: center_horizontal,
+    center_vertical: center_vertical
   )
 
   automator.run_automation

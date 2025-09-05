@@ -83,12 +83,50 @@ Press `Ctrl+C` at any time to stop early and save the extracted text.
 
 ## Configuration Options
 
+### Command Line Options
+- `--debug` - Enable debug mode with screenshot and hOCR file saving
+- `--center` - Center the capture region both horizontally and vertically
+- `--center-horizontal` - Center the capture region horizontally only
+- `--center-vertical` - Center the capture region vertically only
+- `--help` - Show help message
+
+### Runtime Settings
 | Option | Description | Default |
 |--------|-------------|---------|
 | `wait_time` | Delay after page navigation | 3.0 seconds |
 | `output_file` | Custom output filename | Auto-generated timestamp |
-| `preserve_formatting` | Use hOCR for structure preservation | false |
+| `preserve_formatting` | Use hOCR for structure preservation with typography tracking | false |
 | `max_unchanged` | Number of unchanged screenshots before stopping | 2 |
+
+## Display Resolution Detection
+
+The script needs to know your display's UI resolution (not native pixel resolution) for proper coordinate handling and centering. It uses the following detection methods in order:
+
+1. **Configuration file** (`.display_resolution`)
+   - Create a file named `.display_resolution` in the project directory
+   - Contents should be your UI resolution, e.g., `1792x1120`
+   - This takes highest priority and overrides auto-detection
+
+2. **System profiler "UI Looks like"**
+   - Automatically reads from macOS system profiler when available
+   - Not all systems report this field
+
+3. **Native resolution mapping**
+   - Detects common Mac displays and applies typical scaled resolutions:
+     - MacBook Pro 14" (3072x1920) → 1792x1120 ("more space" setting)
+     - MacBook Pro 16" (3456x2234) → 2016x1302 ("more space" setting)
+     - MacBook Air 15" (3024x1964) → 1764x1145 ("more space" setting)
+     - Other displays → assumes 2x scaling
+
+4. **Fallback default**
+   - Uses 1792x1120 if all detection methods fail
+   - Displays a warning message with instructions to create config file
+
+### Important Notes on Coordinates
+- Mouse coordinates from `cliclick` are in UI/scaled resolution
+- `screencapture -R` expects coordinates in UI/scaled resolution
+- The captured images are saved at native pixel resolution (2x on retina)
+- No coordinate scaling is needed between mouse input and screenshot capture
 
 ## OCR Capabilities
 
