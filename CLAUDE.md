@@ -48,16 +48,16 @@ ruby --version                   # Check Ruby version (3.4.5 currently in use)
   - `images_are_similar?`: Detects when reaching end of document
   - `save_extracted_text`: Outputs extracted text to markdown file
 
-### OCR Capabilities (from `rtesseract_formatting_guide.md`)
-The project supports multiple OCR output formats:
-- **hOCR**: HTML format with positioning and confidence levels
-- **TSV**: Tabular format with bounding boxes and confidence scores
-- **ALTO XML**: Structured XML with layout analysis
+### OCR Capabilities
+The project uses Tesseract's ALTO XML format for optimal text extraction:
+- **ALTO XML**: Primary format - preserves paragraph structure perfectly with typography metadata
+- **Fallback**: Plain text extraction with PSM 1 (auto-OSD) if ALTO fails
 
-Page Segmentation Modes (PSM) can be configured:
-- PSM 6: Uniform block of text (optimal for ebooks)
-- PSM 3: Fully automatic page segmentation (default)
-- PSM 11/12: Sparse text detection modes
+Key features:
+- PSM 1 (auto-OSD): Handles two-page spreads automatically
+- Typography detection: Adds minimal markers only for significant size changes (>20% and >5 points)
+- Single-pass operation: No need for multiple OCR calls
+- Debug mode: Saves ALTO XML files for inspection
 
 ### Workflow
 1. User selects content region (interactive or manual coordinates)

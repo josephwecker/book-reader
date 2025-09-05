@@ -10,7 +10,7 @@ require 'tmpdir'
 # Ebook Reader Automation Script
 # Automates page navigation, OCR extraction, and text compilation from ebook readers.
 class EbookAutomator
-  def initialize(content_region: nil, wait_time: 3.0, output_file: nil, preserve_formatting: false, debug_mode: false, center_horizontal: false, center_vertical: false)
+  def initialize(content_region: nil, wait_time: 3.0, output_file: nil, preserve_formatting: false, debug_mode: false, center_horizontal: false, center_vertical: false, save_xml: false)
     @content_region = content_region
     @wait_time = wait_time
     @output_file = output_file || "ebook_extract_#{Time.now.strftime('%Y%m%d_%H%M%S')}.md"
@@ -18,6 +18,7 @@ class EbookAutomator
     @debug_mode = debug_mode
     @center_horizontal = center_horizontal
     @center_vertical = center_vertical
+    @save_xml = save_xml
 
     # OCR and comparison settings
     @unchanged_count = 0
@@ -28,6 +29,7 @@ class EbookAutomator
     @start_time = nil
     @pages_with_text = 0
     @target_app = nil  # Track the ebook reader app
+    @alto_xml_pages = []  # Store ALTO XML for each page if --xml is enabled
 
     # Temporary directory for screenshots
     @temp_dir = Dir.mktmpdir('ebook_automation')
@@ -344,7 +346,7 @@ class EbookAutomator
     false
   end
 
-  def perform_ocr(screenshot_path, page_number)
+  def perform_ocr(screenshot_path, page_number, use_plain_text: false)
     return unless File.exist?(screenshot_path)
 
     # Save screenshot for debugging if in debug mode
@@ -474,6 +476,38 @@ class EbookAutomator
           Time.at(duration).utc.strftime("%M:%S")
         end
         puts "⏱️  Duration: #{formatted_duration} (#{pages_per_min} pages/min)"
+      end
+      
+      # Save concatenated ALTO XML if --xml flag was set
+      if @save_xml && !@alto_xml_pages.empty?
+        xml_file = @output_file.sub(/\.md$/, '.xml')
+        
+        # Create a wrapper XML document for all pages
+        combined_xml = <<~XML
+          <?xml version="1.0" encoding="UTF-8"?>
+          <alto xmlns="http://www.loc.gov/standards/alto/ns-v4#">
+            <Description>
+              <MeasurementUnit>pixel</MeasurementUnit>
+              <sourceImageInformation>
+                <fileName>Combined OCR output from #{@alto_xml_pages.length} pages</fileName>
+              </sourceImageInformation>
+            </Description>
+            <Layout>
+        XML
+        
+        # Extract just the Layout content from each page and combine
+        @alto_xml_pages.each_with_index do |page_xml, idx|
+          if page_xml =~ /<Layout>(.*?)<\/Layout>/m
+            layout_content = $1
+            combined_xml << "              <!-- Page #{idx + 1} -->\n"
+            combined_xml << layout_content
+          end
+        end
+        
+        combined_xml << "            </Layout>\n</alto>"
+        
+        File.write(xml_file, combined_xml)
+        puts "📄 ALTO XML saved to: #{xml_file}"
       end
       
       puts "="*50
@@ -624,89 +658,141 @@ class EbookAutomator
     end
   end
   
+  # Helper to check if typography change is significant
+  def significant_typography_change?(old_typo, new_typo)
+    return false if old_typo.nil? || new_typo.nil?
+    return false if old_typo == new_typo
+    
+    # Parse typography strings (format: "size|desc|asc")
+    old_parts = old_typo.split('|').map(&:to_f)
+    new_parts = new_typo.split('|').map(&:to_f)
+    
+    return false unless old_parts.length == 3 && new_parts.length == 3
+    
+    # Check if ALL three values changed
+    size_changed = (old_parts[0] - new_parts[0]).abs > 0.01
+    desc_changed = (old_parts[1] - new_parts[1]).abs > 0.01
+    asc_changed = (old_parts[2] - new_parts[2]).abs > 0.01
+    
+    # All three must change
+    return false unless size_changed && desc_changed && asc_changed
+    
+    # At least one must change by more than 1.0
+    max_change = [
+      (old_parts[0] - new_parts[0]).abs,
+      (old_parts[1] - new_parts[1]).abs,
+      (old_parts[2] - new_parts[2]).abs
+    ].max
+    
+    max_change > 1.0
+  end
+  
   def extract_with_formatting(screenshot_path, page_number = 0)
-    # Use real hOCR by calling tesseract directly
+    # Use ALTO XML format for better paragraph detection and typography metadata
     # NOTE: We're using PSM 1 (auto-OSD) which handles two-page spreads automatically.
     # If switching to other PSM modes (3, 4, 6, etc), you'll need to implement image
     # splitting to process left/right pages separately - see test-two-page-ocr.rb for example
     begin
+      require 'tempfile'
+      require 'rexml/document'
+      
       if @debug_mode
-        puts "  Using real hOCR output from tesseract with PSM 1 (handles two-page spreads)"
+        puts "  Using ALTO XML output from tesseract with PSM 1 (handles two-page spreads)"
       end
       
-      # Call tesseract directly to get hOCR output with auto-OSD (orientation and script detection)
+      # Create temp file for ALTO output
+      tmpfile = Tempfile.new(['ocr', '.xml'])
+      output_base = tmpfile.path.sub('.xml', '')
+      
+      # Call tesseract directly to get ALTO output with auto-OSD (orientation and script detection)
       # PSM 1 automatically handles page segmentation for two-page spreads
-      hocr = `tesseract '#{screenshot_path}' - --psm 1 -c tessedit_create_hocr=1 2>/dev/null`
+      system("tesseract '#{screenshot_path}' '#{output_base}' --psm 1 alto 2>/dev/null")
+      alto_path = "#{output_base}.xml"
       
-      # Save hOCR output if in debug mode
-      if @debug_mode && @debug_dir && hocr.include?('<html')
-        hocr_path = File.join(@debug_dir, "page_#{page_number.to_s.rjust(3, '0')}.hocr")
-        File.write(hocr_path, hocr)
-        puts "  hOCR saved to: #{hocr_path} (#{(hocr.length / 1024.0).round(1)} KB)"
+      unless File.exist?(alto_path)
+        if @debug_mode
+          puts "  ALTO generation failed, falling back to plain text"
+        end
+        tmpfile.unlink
+        return RTesseract.new(screenshot_path, options: '--psm 1').to_s
       end
       
-      if hocr.include?('<html') && hocr.include?('ocr_')
-        # We have real hOCR! Parse it with typography tracking
-        text_blocks = []
-        current_typography = nil
+      # Parse ALTO XML
+      alto_content = File.read(alto_path)
+      doc = REXML::Document.new(alto_content)
+      
+      # Save ALTO output if in debug mode or --xml flag
+      if @debug_mode && @debug_dir
+        debug_alto_path = File.join(@debug_dir, "page_#{page_number.to_s.rjust(3, '0')}.alto.xml")
+        File.write(debug_alto_path, alto_content)
+        puts "  ALTO saved to: #{debug_alto_path} (#{(alto_content.length / 1024.0).round(1)} KB)"
+      end
+      
+      # Store ALTO XML for concatenated output if --xml flag is set
+      if @save_xml
+        @alto_xml_pages << alto_content
+      end
+      
+      text_blocks = []
+      last_avg_height = nil
+      
+      # Process each TextBlock (paragraph)
+      doc.elements.each('//TextBlock') do |block|
+        # Extract lines and calculate average text height
+        lines = []
+        heights = []
         
-        # Parse lines with typography information
-        # Capture the full span tag including attributes and content
-        hocr.scan(/<span[^>]*class=['"]ocr_line['"][^>]*title=['"]([^'"]+)['"][^>]*>(.*?)<\/span>/m) do |match|
-          title_attrs = match[0]
-          line_html = match[1]
-          
-          # Extract typography attributes from the title attribute
-          typography = extract_typography_from_title(title_attrs)
-          
-          # Extract the text content
-          line_text = line_html.gsub(/<[^>]+>/, ' ').gsub(/\s+/, ' ').strip
-          
-          unless line_text.empty?
-            # Check if typography changed
-            if typography && typography != current_typography
-              # Add extra newlines and markdown comment for format change
-              text_blocks << "" unless text_blocks.empty?  # Extra newline
-              text_blocks << "%% f(#{typography}) %%"
-              current_typography = typography
-            end
-            
-            text_blocks << line_text
+        block.elements.each('TextLine') do |line|
+          line_text = []
+          line.elements.each('String') do |string|
+            line_text << string.attributes['CONTENT']
+            # Use string height as typography indicator
+            height = string.attributes['HEIGHT'].to_i
+            heights << height if height > 0
           end
+          lines << line_text.join(' ') unless line_text.empty?
         end
         
-        # If no lines found, fall back to paragraph extraction
-        if text_blocks.empty?
-          hocr.scan(/<p[^>]*class=['"]ocr_par['"][^>]*>(.*?)<\/p>/m) do |match|
-            paragraph_html = match[0]
-            # Extract text from spans within paragraph
-            paragraph_text = paragraph_html.gsub(/<[^>]+>/, ' ').gsub(/\s+/, ' ').strip
-            text_blocks << paragraph_text unless paragraph_text.empty?
-          end
+        next if lines.empty?
+        
+        # Calculate average height for this paragraph
+        avg_height = heights.empty? ? 0 : (heights.sum.to_f / heights.count).round
+        
+        # Add typography marker if size changed significantly (> 20% change or > 5 points)
+        if last_avg_height.nil? || 
+           ((avg_height - last_avg_height).abs > (last_avg_height * 0.2) && 
+            (avg_height - last_avg_height).abs > 5)
+          text_blocks << "" unless text_blocks.empty?  # Add spacing before marker
+          text_blocks << "%% size: #{avg_height} %%"
+          text_blocks << ""  # Add spacing after marker
+          last_avg_height = avg_height
         end
         
-        if @debug_mode
-          puts "  Parsed #{text_blocks.length} text blocks from hOCR"
-        end
-        
-        result = text_blocks.join("\n")
-        
-        # If parsing failed, fall back
-        if result.strip.empty?
-          STDERR.puts "Warning: hOCR parsing returned empty, falling back to PSM 1"
-          RTesseract.new(screenshot_path, options: '--psm 1').to_s
-        else
-          result
-        end
-      else
-        # hOCR generation failed, fall back to PSM 1 (auto-OSD)
-        if @debug_mode
-          puts "  hOCR generation failed, using PSM 1 (auto-OSD) instead"
-        end
+        # Add paragraph text (joining lines with spaces to preserve flow)
+        paragraph_text = lines.join(' ')
+        text_blocks << paragraph_text
+        text_blocks << ""  # Empty line after paragraph
+      end
+      
+      # Clean up temp files
+      File.delete(alto_path) if File.exist?(alto_path)
+      tmpfile.unlink
+      
+      if @debug_mode
+        puts "  Parsed #{text_blocks.count { |b| !b.empty? && !b.start_with?('%%') }} paragraphs from ALTO"
+      end
+      
+      result = text_blocks.join("\n")
+      
+      # If parsing failed, fall back
+      if result.strip.empty?
+        STDERR.puts "Warning: ALTO parsing returned empty, falling back to PSM 1"
         RTesseract.new(screenshot_path, options: '--psm 1').to_s
+      else
+        result
       end
     rescue => e
-      STDERR.puts "Warning: Formatting extraction failed, falling back to PSM 6: #{e.message}"
+      STDERR.puts "Warning: ALTO extraction failed, falling back to PSM 6: #{e.message}"
       # Fallback to regular OCR
       RTesseract.new(screenshot_path, options: '--psm 6').to_s
     end
@@ -719,11 +805,18 @@ def main(args = ARGV)
   debug_mode = false
   center_horizontal = false
   center_vertical = false
+  save_xml = false
   
   # Check for debug flag
   if args.include?('--debug')
     debug_mode = true
     args.delete('--debug')
+  end
+  
+  # Check for XML save flag
+  if args.include?('--xml')
+    save_xml = true
+    args.delete('--xml')
   end
   
   # Check for center flags
@@ -754,6 +847,7 @@ def main(args = ARGV)
       Options:
         --help, -h           Show this help message
         --debug              Enable debug mode (save screenshots and test OCR modes)
+        --xml                Save concatenated ALTO XML output alongside markdown
         --center             Center the capture region on a 3072x1920 display (both H & V)
         --center-horizontal  Center horizontally only
         --center-vertical    Center vertically only
