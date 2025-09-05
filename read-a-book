@@ -190,7 +190,15 @@ class EbookAutomator
   end
 
   def interactive_region_selection
-    # Use AppleScript to get mouse coordinates
+    # Check if cliclick is available for better mouse tracking
+    has_cliclick = system('which cliclick > /dev/null 2>&1')
+    
+    unless has_cliclick
+      puts "\n⚠️  Note: For automatic mouse position detection, install cliclick:"
+      puts "    brew install cliclick"
+      puts "  Otherwise, you'll need to enter coordinates manually.\n\n"
+    end
+    
     puts 'Position your mouse at the TOP-LEFT corner of the content area and press Enter...'
     gets
 
@@ -213,15 +221,21 @@ class EbookAutomator
   end
 
   def get_mouse_position
-    script = <<~APPLESCRIPT
-      tell application "System Events"
-        set mousePos to (get the mouse position)
-        return item 1 of mousePos as string & "," & item 2 of mousePos as string
-      end tell
-    APPLESCRIPT
-
-    result = `osascript -e '#{script}'`.chomp
-    result.split(',').map(&:to_i)
+    # Try using cliclick if available (can be installed with: brew install cliclick)
+    if system('which cliclick > /dev/null 2>&1')
+      result = `cliclick p`.chomp
+      if result =~ /(\d+),(\d+)/
+        return [$1.to_i, $2.to_i]
+      end
+    end
+    
+    # Fallback: prompt user to enter coordinates manually
+    puts "Please enter the mouse coordinates manually:"
+    print "X coordinate: "
+    x = gets.chomp.to_i
+    print "Y coordinate: "
+    y = gets.chomp.to_i
+    [x, y]
   end
 
   def take_screenshot(region: nil)
