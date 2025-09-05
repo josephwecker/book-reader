@@ -10,11 +10,12 @@ require 'tmpdir'
 # Ebook Reader Automation Script
 # Automates page navigation, OCR extraction, and text compilation from ebook readers.
 class EbookAutomator
-  def initialize(content_region: nil, wait_time: 3.0, output_file: nil, preserve_formatting: false)
+  def initialize(content_region: nil, wait_time: 3.0, output_file: nil, preserve_formatting: false, debug_mode: false)
     @content_region = content_region
     @wait_time = wait_time
     @output_file = output_file || "ebook_extract_#{Time.now.strftime('%Y%m%d_%H%M%S')}.md"
     @preserve_formatting = preserve_formatting
+    @debug_mode = debug_mode
 
     # OCR and comparison settings
     @unchanged_count = 0
@@ -28,6 +29,8 @@ class EbookAutomator
 
     # Temporary directory for screenshots
     @temp_dir = Dir.mktmpdir('ebook_automation')
+    @debug_dir = @debug_mode ? "debug_screenshots_#{Time.now.strftime('%Y%m%d_%H%M%S')}" : nil
+    FileUtils.mkdir_p(@debug_dir) if @debug_dir
 
     # Verify dependencies
     verify_dependencies
@@ -256,15 +259,9 @@ class EbookAutomator
     return false unless img1_path && img2_path
     return false unless File.exist?(img1_path) && File.exist?(img2_path)
 
-    # Use ImageMagick to compare images
-    img1 = MiniMagick::Image.open(img1_path)
-    img2 = MiniMagick::Image.open(img2_path)
-
-    # Ensure same size
-    return false if img1.width != img2.width || img1.height != img2.height
-
-    # Use ImageMagick compare with RMSE metric
-    result = `compare -metric RMSE '#{img1_path}' '#{img2_path}' /dev/null 2>&1`
+    # Use ImageMagick compare command directly without loading images into Ruby memory
+    # This is more memory efficient for large screenshots
+    result = `magick compare -metric RMSE '#{img1_path}' '#{img2_path}' /dev/null 2>&1`
     
     # Parse the result - format is "value (normalized)"
     if result =~ /(\d+\.?\d*)\s*\(/
@@ -276,7 +273,7 @@ class EbookAutomator
     end
     
     false
-  rescue MiniMagick::Error => e
+  rescue => e
     STDERR.puts "Image comparison error: #{e.message}"
     false
   end
@@ -284,15 +281,54 @@ class EbookAutomator
   def perform_ocr(screenshot_path, page_number)
     return unless File.exist?(screenshot_path)
 
-    # Perform OCR using rtesseract with formatting support
-    text = if @preserve_formatting
-      extract_with_formatting(screenshot_path)
-    else
-      RTesseract.new(screenshot_path, options: '--psm 6').to_s
+    # Save screenshot for debugging if in debug mode
+    if @debug_mode && @debug_dir
+      debug_path = File.join(@debug_dir, "page_#{page_number.to_s.rjust(3, '0')}.png")
+      FileUtils.cp(screenshot_path, debug_path)
+      puts "🔍 Debug: Screenshot saved to #{debug_path}"
     end
 
+    # In debug mode, just show what PSM mode we're using (no need to test all modes anymore)
+    if @debug_mode
+      puts "\n🔍 Debug: OCR processing page #{page_number}"
+      if @preserve_formatting
+        puts "  Mode: PSM 1 (auto-OSD) with hOCR for formatting preservation"
+      else
+        puts "  Mode: PSM 6 (uniform block of text)"
+      end
+    end
+
+    # Perform OCR using rtesseract with formatting support
+    if @debug_mode
+      puts "  Using formatting: #{@preserve_formatting}"
+    end
+    
+    text = if @preserve_formatting
+      extract_with_formatting(screenshot_path, page_number)
+    else
+      # NOTE: Using PSM 6 for regular OCR. For two-page spreads, PSM 1 (used in formatting mode)
+      # handles them better. If you need PSM 6 with two-page spreads, implement image splitting
+      # as shown in test-two-page-ocr.rb
+      ocr = RTesseract.new(screenshot_path, options: '--psm 6')
+      result = ocr.to_s
+      if @debug_mode
+        puts "  OCR object created, result length: #{result.length}"
+      end
+      ocr = nil  # Explicitly release OCR object
+      result
+    end
+    
+    # Debug: Show what we got
+    if @debug_mode
+      puts "  Main OCR result: #{text.nil? ? 'nil' : "#{text.length} chars"}"
+      puts "  First 100 chars: #{text[0..100]}" if text && !text.empty?
+    end
+    
+    # Force garbage collection periodically to prevent memory buildup
+    GC.start if page_number % 10 == 0
+
     # Clean up text
-    text = text.strip
+    text = text.to_s.strip  # Ensure text is a string before stripping
     unless text.empty?
       @extracted_text << text
       @pages_with_text += 1
@@ -309,9 +345,12 @@ class EbookAutomator
     else
       puts "✗ No text found on page #{page_number}"
     end
+    
+    text  # Return the extracted text
 
   rescue => e
     STDERR.puts "OCR error on page #{page_number}: #{e.message}"
+    nil  # Return nil on error
   end
 
   def navigate_next_page
@@ -380,6 +419,10 @@ class EbookAutomator
 
   def cleanup_temp_files
     FileUtils.rm_rf(@temp_dir) if @temp_dir && Dir.exist?(@temp_dir)
+    if @debug_mode && @debug_dir
+      puts "\n🔍 Debug screenshots saved in: #{@debug_dir}"
+      puts "   Review these to check capture quality"
+    end
   end
 
   def display_progress(page_count)
@@ -400,6 +443,7 @@ class EbookAutomator
     puts "💾 Output file: #{@output_file}"
     puts "⏱  Wait time: #{@wait_time}s minimum"
     puts "📄 Formatting: #{@preserve_formatting ? 'Preserving structure' : 'Plain text'}"
+    puts "🔍 Debug mode: #{@debug_mode ? "ON - screenshots saved to #{@debug_dir}" : 'OFF'}"
     puts "🛑 Press Ctrl+C to stop early"
     puts "="*50
   end
@@ -433,33 +477,114 @@ class EbookAutomator
     end
   end
 
-  def extract_with_formatting(screenshot_path)
-    # Try to extract with hOCR for better formatting
+  # Helper method to extract and round typography attributes from hOCR title attribute
+  def extract_typography_from_title(title)
+    # Extract x_size, x_descenders, x_ascenders from title
+    x_size = x_desc = x_asc = nil
+    
+    if title =~ /x_size\s+([\d.]+)/
+      x_size = ($1.to_f / 0.5).round * 0.5  # Round to nearest 0.5
+    end
+    
+    if title =~ /x_descenders\s+([\d.]+)/
+      x_desc = ($1.to_f / 0.5).round * 0.5  # Round to nearest 0.5
+    end
+    
+    if title =~ /x_ascenders\s+([\d.]+)/
+      x_asc = ($1.to_f / 0.5).round * 0.5  # Round to nearest 0.5
+    end
+    
+    # Return formatted string if we have at least x_size
+    if x_size
+      "#{x_size}|#{x_desc || 0}|#{x_asc || 0}"
+    else
+      nil
+    end
+  end
+  
+  def extract_with_formatting(screenshot_path, page_number = 0)
+    # Use real hOCR by calling tesseract directly
+    # NOTE: We're using PSM 1 (auto-OSD) which handles two-page spreads automatically.
+    # If switching to other PSM modes (3, 4, 6, etc), you'll need to implement image
+    # splitting to process left/right pages separately - see test-two-page-ocr.rb for example
     begin
-      hocr = RTesseract.new(screenshot_path, output: 'hocr').to_s
-      
-      # Parse hOCR to extract text while preserving structure
-      text_blocks = []
-      
-      # Extract paragraphs
-      hocr.scan(/<p[^>]*class='ocr_par'[^>]*>(.*?)<\/p>/m) do |match|
-        paragraph_html = match[0]
-        # Extract text from spans within paragraph
-        paragraph_text = paragraph_html.gsub(/<[^>]+>/, ' ').gsub(/\s+/, ' ').strip
-        text_blocks << paragraph_text unless paragraph_text.empty?
+      if @debug_mode
+        puts "  Using real hOCR output from tesseract with PSM 1 (handles two-page spreads)"
       end
       
-      # If no paragraphs found, try extracting lines
-      if text_blocks.empty?
-        hocr.scan(/<span[^>]*class='ocr_line'[^>]*>(.*?)<\/span>/m) do |match|
-          line_text = match[0].gsub(/<[^>]+>/, ' ').gsub(/\s+/, ' ').strip
-          text_blocks << line_text unless line_text.empty?
+      # Call tesseract directly to get hOCR output with auto-OSD (orientation and script detection)
+      # PSM 1 automatically handles page segmentation for two-page spreads
+      hocr = `tesseract '#{screenshot_path}' - --psm 1 -c tessedit_create_hocr=1 2>/dev/null`
+      
+      # Save hOCR output if in debug mode
+      if @debug_mode && @debug_dir && hocr.include?('<html')
+        hocr_path = File.join(@debug_dir, "page_#{page_number.to_s.rjust(3, '0')}.hocr")
+        File.write(hocr_path, hocr)
+        puts "  hOCR saved to: #{hocr_path} (#{(hocr.length / 1024.0).round(1)} KB)"
+      end
+      
+      if hocr.include?('<html') && hocr.include?('ocr_')
+        # We have real hOCR! Parse it with typography tracking
+        text_blocks = []
+        current_typography = nil
+        
+        # Parse lines with typography information
+        # Capture the full span tag including attributes and content
+        hocr.scan(/<span[^>]*class=['"]ocr_line['"][^>]*title=['"]([^'"]+)['"][^>]*>(.*?)<\/span>/m) do |match|
+          title_attrs = match[0]
+          line_html = match[1]
+          
+          # Extract typography attributes from the title attribute
+          typography = extract_typography_from_title(title_attrs)
+          
+          # Extract the text content
+          line_text = line_html.gsub(/<[^>]+>/, ' ').gsub(/\s+/, ' ').strip
+          
+          unless line_text.empty?
+            # Check if typography changed
+            if typography && typography != current_typography
+              # Add extra newlines and markdown comment for format change
+              text_blocks << "" unless text_blocks.empty?  # Extra newline
+              text_blocks << "%% f(#{typography}) %%"
+              current_typography = typography
+            end
+            
+            text_blocks << line_text
+          end
         end
+        
+        # If no lines found, fall back to paragraph extraction
+        if text_blocks.empty?
+          hocr.scan(/<p[^>]*class=['"]ocr_par['"][^>]*>(.*?)<\/p>/m) do |match|
+            paragraph_html = match[0]
+            # Extract text from spans within paragraph
+            paragraph_text = paragraph_html.gsub(/<[^>]+>/, ' ').gsub(/\s+/, ' ').strip
+            text_blocks << paragraph_text unless paragraph_text.empty?
+          end
+        end
+        
+        if @debug_mode
+          puts "  Parsed #{text_blocks.length} text blocks from hOCR"
+        end
+        
+        result = text_blocks.join("\n")
+        
+        # If parsing failed, fall back
+        if result.strip.empty?
+          STDERR.puts "Warning: hOCR parsing returned empty, falling back to PSM 1"
+          RTesseract.new(screenshot_path, options: '--psm 1').to_s
+        else
+          result
+        end
+      else
+        # hOCR generation failed, fall back to PSM 1 (auto-OSD)
+        if @debug_mode
+          puts "  hOCR generation failed, using PSM 1 (auto-OSD) instead"
+        end
+        RTesseract.new(screenshot_path, options: '--psm 1').to_s
       end
-      
-      text_blocks.join("\n\n")
     rescue => e
-      STDERR.puts "Warning: hOCR extraction failed, falling back to plain text: #{e.message}"
+      STDERR.puts "Warning: Formatting extraction failed, falling back to PSM 6: #{e.message}"
       # Fallback to regular OCR
       RTesseract.new(screenshot_path, options: '--psm 6').to_s
     end
@@ -468,7 +593,16 @@ end
 
 # Main execution
 def main(args = ARGV)
-  # Simple argument handling for help
+  # Simple argument handling
+  debug_mode = false
+  
+  # Check for debug flag
+  if args.include?('--debug')
+    debug_mode = true
+    args.delete('--debug')
+  end
+  
+  # Check for help
   if args.include?('--help') || args.include?('-h')
     puts <<~HELP
       Usage: #{$0} [options]
@@ -478,6 +612,7 @@ def main(args = ARGV)
       
       Options:
         --help, -h    Show this help message
+        --debug       Enable debug mode (save screenshots and test OCR modes)
       
       The script will prompt you for:
         - Wait time between pages
@@ -507,12 +642,23 @@ def main(args = ARGV)
   if preserve_formatting
     puts 'Note: Formatting preservation may be slower but will attempt to preserve structure'
   end
+  
+  unless debug_mode  # Only ask if not already set via command line
+    print 'Enable debug mode to save screenshots and test OCR? (y/N): '
+    debug_input = gets.chomp.downcase
+    debug_mode = debug_input.start_with?('y')
+  end
+  
+  if debug_mode
+    puts '🔍 Debug mode enabled - screenshots will be saved for analysis'
+  end
 
   # Create and run automator
   automator = EbookAutomator.new(
     wait_time: wait_time,
     output_file: output_file,
-    preserve_formatting: preserve_formatting
+    preserve_formatting: preserve_formatting,
+    debug_mode: debug_mode
   )
 
   automator.run_automation
